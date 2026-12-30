@@ -19,6 +19,9 @@ jobs:
       DEPLOY_WORKER_NAME: sink
       SINK_HOME_URL: ${{ vars.SINK_HOME_URL }}
       SINK_DOMAINS: ${{ vars.SINK_DOMAINS }}
+      # 302 + no-store supaya perubahan tujuan link langsung terbaca browser
+      SINK_REDIRECT_STATUS_CODE: ${{ vars.SINK_REDIRECT_STATUS_CODE || '302' }}
+      SINK_REDIRECT_NO_STORE: ${{ vars.SINK_REDIRECT_NO_STORE || 'true' }}
       DEPLOY_R2_BUCKET_NAME: ${{ vars.DEPLOY_R2_BUCKET_NAME }}
     steps:
       - uses: actions/checkout@v4
