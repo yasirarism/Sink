@@ -1,0 +1,94 @@
+name: Deploy to Cloudflare
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloudflare
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DEPLOY_WORKER_NAME: sink
+      SINK_HOME_URL: ${{ vars.SINK_HOME_URL }}
+      SINK_DOMAINS: ${{ vars.SINK_DOMAINS }}
+      DEPLOY_R2_BUCKET_NAME: ${{ vars.DEPLOY_R2_BUCKET_NAME }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare D1 and KV
+        env:
+          SINK_SITE_TOKEN: ${{ secrets.SINK_SITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID SINK_SITE_TOKEN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret $name belum diset"
+              exit 1
+            fi
+          done
+          if [ "${#SINK_SITE_TOKEN}" -lt 8 ] || [[ "$SINK_SITE_TOKEN" =~ [[:space:]] ]]; then
+            echo "::error::SINK_SITE_TOKEN minimal 8 karakter dan tanpa spasi"
+            exit 1
+          fi
+
+          api() {
+            local response
+            response=$(curl -sS "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID$1" \
+              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "${@:2}")
+            if [ "$(jq -r '.success' <<< "$response")" != "true" ]; then
+              echo "::error::Cloudflare menolak $1: $(jq -c '.errors' <<< "$response")" >&2
+              return 1
+            fi
+            printf '%s' "$response"
+          }
+
+          workers=$(api /workers/scripts)
+          databases=$(api "/d1/database?name=sink")
+          namespaces=$(api "/storage/kv/namespaces?per_page=1000")
+          worker=$(jq -r 'any(.result[]; .id == "sink")' <<< "$workers")
+          d1=$(jq -r 'first(.result[] | select(.name == "sink") | .uuid) // empty' <<< "$databases")
+          kv=$(jq -r 'first(.result[] | select(.title == "sink") | .id) // empty' <<< "$namespaces")
+
+          if [ "$worker" = "true" ] && { [ -z "$d1" ] || [ -z "$kv" ]; }; then
+            echo "::error::Worker sink sudah ada tapi D1/KV bernama sink tidak lengkap. Dihentikan supaya instalasi lama tidak tertimpa."
+            exit 1
+          fi
+          if [ -z "$d1" ]; then
+            created=$(api /d1/database -d '{"name":"sink"}')
+            d1=$(jq -r '.result.uuid' <<< "$created")
+            echo "D1 dibuat"
+          fi
+          if [ -z "$kv" ]; then
+            created=$(api /storage/kv/namespaces -d '{"title":"sink"}')
+            kv=$(jq -r '.result.id' <<< "$created")
+            echo "KV dibuat"
+          fi
+          echo "DEPLOY_D1_DATABASE_ID=$d1" >> "$GITHUB_ENV"
+          echo "DEPLOY_KV_NAMESPACE_ID=$kv" >> "$GITHUB_ENV"
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm db:migrate:remote
+
+      - name: Deploy
+        env:
+          SINK_SITE_TOKEN: ${{ secrets.SINK_SITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          secrets_file="$RUNNER_TEMP/sink-secrets.json"
+          trap 'rm -f "$secrets_file"' EXIT
+          (umask 077 && jq -n '{SINK_SITE_TOKEN: env.SINK_SITE_TOKEN}' > "$secrets_file")
+          pnpm exec cf deploy --prebuilt --secrets-file "$secrets_file"
